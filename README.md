@@ -118,6 +118,9 @@ copy .env.example .env          # macOS/Linux: cp .env.example .env
 ## 5. 실행
 
 ```bash
+# 웹 버전 (브라우저에서 http://localhost:8501)
+streamlit run app.py
+
 # 대화형 상담 (처음 실행 시 지식베이스 자동 인덱싱)
 python main.py chat
 
@@ -149,6 +152,7 @@ python main.py ingest
 ```
 my-miniproject/
 ├── main.py            # 에이전트 전체 (청킹·인덱싱, 그래프, 계산 도구, CLI)
+├── app.py             # Streamlit 웹 UI (main.py의 에이전트 사용)
 ├── requirements.txt
 ├── .env.example
 ├── data/
