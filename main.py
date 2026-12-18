@@ -4,7 +4,7 @@
 RAG Essentials 강의에서 다룬 기법을 하나의 LangGraph 에이전트로 묶은 미니 프로젝트.
 
   [Knowledge Base]  내장 지식베이스(data/labor_law_kb.md) → 법령별·조문(제N조) 단위 Semantic Chunking
-                    + 메타데이터 → OpenAI Embedding → FAISS(Flat Index, 코사인) 인덱싱 (자동, 변경 감지)
+                    + 메타데이터 → Embedding(Baze 게이트웨이) → FAISS(Flat Index, 코사인) 인덱싱 (자동, 변경 감지)
   [Adaptive RAG]    질문 분석 후 vectorstore / web_search / calculator / general 로 라우팅
   [Advanced RAG]    Pre-Retrieval : Multi-Query(질문 재작성·법률 용어 변환)
                     Retrieval     : MMR 검색 (중복 줄이고 다양성 확보)
@@ -23,6 +23,7 @@ RAG Essentials 강의에서 다룬 기법을 하나의 LangGraph 에이전트로
 from __future__ import annotations
 
 import argparse
+import calendar
 import hashlib
 import json
 import operator
@@ -34,14 +35,13 @@ from pathlib import Path
 from typing import Annotated, Literal, TypedDict
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field
-
 from langchain_core.documents import Document
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.tools import tool
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel, Field
 
 load_dotenv()
 
@@ -57,6 +57,11 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 DB_DIR = BASE_DIR / "vector_db"
 
+# Baze 게이트웨이(OpenAI 호환 API)로 LLM·임베딩을 호출한다.
+# BAZE_* 가 없으면 OPENAI_* 로 대체해 OpenAI에 직접 붙을 수도 있다.
+API_KEY = (os.getenv("BAZE_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
+BASE_URL = (os.getenv("BAZE_BASE_URL") or os.getenv("OPENAI_BASE_URL") or "").strip() or None
+
 LLM_MODEL = os.getenv("LLM_MODEL", "gpt-4o-mini")
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
 
@@ -67,6 +72,7 @@ MMR_FETCH_K = 12           # MMR 후보군 크기
 TOP_N = 6                  # 재정렬 후 LLM에 넘길 최대 문서 수
 MAX_REWRITES = 2           # 질문 재작성(재검색) 최대 횟수
 MAX_GENERATIONS = 2        # 환각 검증 실패 시 재생성 최대 횟수
+EMBED_BATCH = 100          # 임베딩 API 한 번에 보낼 청크 수
 
 # 연도별 최저임금(시급, 원). 매년 8월 고시 → 이듬해 1월 1일 시행.
 # 표에 없는 연도는 웹 검색으로 확인하도록 안내한다.
@@ -89,8 +95,11 @@ def get_llm():
         from langchain_openai import ChatOpenAI
 
         # gpt-5 이후·o 시리즈(추론 모델)는 temperature 지정을 거부할 수 있어 기본값을 쓴다.
-        reasoning = re.match(r"^(o\d|gpt-[5-9])", LLM_MODEL)
-        _llm = ChatOpenAI(model=LLM_MODEL) if reasoning else ChatOpenAI(model=LLM_MODEL, temperature=0)
+        reasoning = re.search(r"(^|/)(o\d|gpt-[5-9])", LLM_MODEL)
+        kwargs = {"model": LLM_MODEL, "api_key": API_KEY, "base_url": BASE_URL, "timeout": 60, "max_retries": 3}
+        if not reasoning:
+            kwargs["temperature"] = 0
+        _llm = ChatOpenAI(**kwargs)
     return _llm
 
 
@@ -99,8 +108,46 @@ def get_embeddings():
     if _embeddings is None:
         from langchain_openai import OpenAIEmbeddings
 
-        _embeddings = OpenAIEmbeddings(model=EMBEDDING_MODEL)
+        _embeddings = OpenAIEmbeddings(
+            model=EMBEDDING_MODEL,
+            api_key=API_KEY,
+            base_url=BASE_URL,
+            timeout=60,
+            max_retries=3,
+            # OpenAI가 아닌 서버는 토큰 ID 배열 입력을 받지 못하는 경우가 많아 원문 텍스트로 보낸다.
+            check_embedding_ctx_length=False,
+        )
     return _embeddings
+
+
+def structured(schema: type[BaseModel]):
+    """구조화 출력 LLM. 기본값(json_schema)은 OpenAI 전용 기능이라
+    Baze 같은 게이트웨이에서도 통하는 function calling 방식을 쓴다."""
+    return get_llm().with_structured_output(schema, method="function_calling")
+
+
+def ask_structured(prompt: ChatPromptTemplate, schema: type[BaseModel], inputs: dict):
+    """구조화 출력 호출. 모델이 도구 호출 없이 답해 결과가 None이면 한 번 더 시도하고,
+    그래도 없으면 None을 돌려준다 (호출하는 쪽에서 안전한 기본값을 쓴다).
+    인증·잔액·네트워크 같은 API 오류는 숨기지 않고 그대로 올린다."""
+    chain = prompt | structured(schema)
+    for _ in range(2):
+        result = chain.invoke(inputs)
+        if result is not None:
+            return result
+    return None
+
+
+def text_of(message) -> str:
+    """AIMessage 본문을 문자열로 (모델에 따라 content가 블록 리스트로 오는 경우 대비)."""
+    content = getattr(message, "content", message)
+    if isinstance(content, list):
+        return "".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in content)
+    return str(content or "")
+
+
+def make_prompt(system: str, human: str) -> ChatPromptTemplate:
+    return ChatPromptTemplate.from_messages([("system", system), ("human", human)])
 
 
 class FaissStore:
@@ -113,6 +160,7 @@ class FaissStore:
 
     INDEX_FILE = "index.faiss"
     DOCS_FILE = "docs.json"
+    MANIFEST_FILE = "manifest.json"   # 어떤 임베딩 모델·파일로 만든 인덱스인지 기록
 
     def __init__(self, directory: Path, embeddings):
         self.dir = directory
@@ -132,7 +180,7 @@ class FaissStore:
     def count(self) -> int:
         return 0 if self.index is None else self.index.ntotal
 
-    def build(self, docs: list[Document], vectors: list[list[float]]) -> None:
+    def build(self, docs: list[Document], vectors: list[list[float]], manifest: dict) -> None:
         """새 인덱스를 임시 파일에 다 쓴 뒤 한 번에 교체한다 (중간 실패 시 기존 인덱스 유지)."""
         import faiss
         import numpy as np
@@ -151,6 +199,8 @@ class FaissStore:
         )
         os.replace(tmp_index, self.dir / self.INDEX_FILE)
         os.replace(tmp_docs, self.dir / self.DOCS_FILE)
+        # manifest는 마지막에 쓴다: 중간에 실패하면 다음 실행 때 다시 인덱싱된다
+        (self.dir / self.MANIFEST_FILE).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         self.index, self.docs = index, docs
 
     def max_marginal_relevance_search(self, query: str, k: int = 4, fetch_k: int = 20, lambda_mult: float = 0.5) -> list[Document]:
@@ -187,7 +237,7 @@ def vectorstore_ready() -> bool:
 
 
 def web_search_available() -> bool:
-    return bool(os.getenv("TAVILY_API_KEY"))
+    return bool(os.getenv("TAVILY_API_KEY", "").strip())
 
 
 # ─────────────────────────────────────────────────────────────
@@ -274,7 +324,8 @@ def split_law_text(text: str, law_name: str, source: str) -> list[Document]:
         title = m.group(2).strip()
         section = next((label for pos, label in reversed(addenda) if pos < m.start()), "")
         if section:
-            article = f"{re.sub(r'\s+', '', section)} {article}"  # 예: "부칙<법률제20520호,2024.10.22.> 제1조"
+            section = re.sub(r"\s+", "", section)
+            article = f"{section} {article}"  # 예: "부칙<법률제20520호,2024.10.22.> 제1조"
         header = f"[{law_name} {article}({title})]"
         pieces = [body] if len(body) <= CHUNK_SIZE else splitter.split_text(body)
         for j, piece in enumerate(pieces):
@@ -297,24 +348,35 @@ def knowledge_files(data_dir: Path = DATA_DIR) -> list[Path]:
     return sorted(p for p in data_dir.glob("*") if p.suffix.lower() in {".md", ".txt"})
 
 
+def build_manifest(files: list[Path]) -> dict:
+    return {
+        "embedding_model": EMBEDDING_MODEL,
+        "base_url": BASE_URL,
+        "files": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
+    }
+
+
 def index_is_stale(data_dir: Path = DATA_DIR) -> bool:
-    """인덱스가 없거나, 지식베이스 파일이 인덱스보다 나중에 수정됐으면 True."""
-    index_file = DB_DIR / FaissStore.INDEX_FILE
+    """인덱스가 없거나, 지식베이스 파일(추가·수정·삭제)이나 임베딩 모델·서버가 바뀌었으면 True.
+    다른 임베딩 모델로 만든 벡터와는 비교할 수 없으므로 모델이 바뀌면 반드시 다시 만든다."""
     files = knowledge_files(data_dir)
     if not files:
         return False
-    if not index_file.exists():
+    manifest_file = DB_DIR / FaissStore.MANIFEST_FILE
+    if not (DB_DIR / FaissStore.INDEX_FILE).exists() or not manifest_file.exists():
         return True
-    return max(p.stat().st_mtime for p in files) > index_file.stat().st_mtime
+    try:
+        saved = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    return saved != build_manifest(files)
 
 
 def ensure_index(data_dir: Path = DATA_DIR) -> None:
     """처음 실행하거나 지식베이스가 바뀌었으면 자동으로 (다시) 인덱싱한다."""
     if index_is_stale(data_dir):
-        print("[i] 지식베이스를 인덱싱합니다 (처음 실행 또는 data/ 변경 감지)...")
-        global _vectorstore
+        print("[i] 지식베이스를 인덱싱합니다 (처음 실행, data/ 또는 임베딩 모델 변경 감지)...")
         ingest(data_dir)
-        _vectorstore = None
 
 
 def ingest(data_dir: Path = DATA_DIR) -> int:
@@ -346,13 +408,14 @@ def ingest(data_dir: Path = DATA_DIR) -> int:
 
     # (2) 임베딩을 먼저 계산 — API 오류가 나도 기존 DB는 건드리지 않은 상태
     texts = [d.page_content for d in all_docs]
-    batch = 200
     vectors: list[list[float]] = []
-    for start in range(0, len(texts), batch):
-        vectors.extend(get_embeddings().embed_documents(texts[start : start + batch]))
+    for start in range(0, len(texts), EMBED_BATCH):
+        vectors.extend(get_embeddings().embed_documents(texts[start : start + EMBED_BATCH]))
+    if len(vectors) != len(all_docs):
+        raise RuntimeError(f"임베딩 개수({len(vectors)})가 청크 개수({len(all_docs)})와 다릅니다. 기존 벡터DB는 그대로 둡니다.")
 
     # (3) 교체: 임시 파일에 쓴 뒤 원자적으로 바꿔치기 (FaissStore.build)
-    get_vectorstore().build(all_docs, vectors)
+    get_vectorstore().build(all_docs, vectors, build_manifest(files))
     print(f"[✓] 총 {len(all_docs)}개 청크를 '{DB_DIR.name}/' 에 인덱싱했습니다.")
     return len(all_docs)
 
@@ -376,8 +439,6 @@ def _minus_months(d: date, months: int) -> date:
     while m <= 0:
         m += 12
         y -= 1
-    import calendar
-
     return date(y, m, min(d.day, calendar.monthrange(y, m)[1]))
 
 
@@ -502,7 +563,8 @@ class RouteQuery(BaseModel):
         description=(
             "vectorstore: 근로기준법·최저임금법·퇴직급여법 등 법 조문과 권리·의무 해석(해고, 연차, 휴게, 임금체불 등). "
             "web_search: 최신 뉴스, 올해·내년 최저임금 결정, 최근 판례·법 개정처럼 법령 원문에 없는 최신 정보. "
-            "calculator: 주휴수당·월급 환산·퇴직금·최저임금 미달 여부처럼 숫자를 넣어 계산해야 하는 질문. "
+            "calculator: 시급·근무시간·입사일 같은 구체적인 숫자를 주고 주휴수당·월급·퇴직금 금액이나 최저임금 미달 여부를 계산해 달라는 질문. "
+            "숫자 없이 받을 수 있는지·요건이 뭔지 묻는 질문은 vectorstore. "
             "general: 인사말이나 노동법과 무관한 질문."
         )
     )
@@ -558,14 +620,10 @@ def fmt_docs(docs: list[Document]) -> str:
 # ─────────────────────────────────────────────────────────────
 def route_question(state: AgentState) -> AgentState:
     """Adaptive RAG: 질문 분석(Query Analysis) 후 경로 결정."""
-    prompt = ChatPromptTemplate.from_messages(
-        [
-            ("system", "당신은 한국 노동법 상담 시스템의 라우터입니다. 질문을 가장 적합한 경로로 분류하세요."),
-            ("human", "{question}"),
-        ]
-    )
-    route = (prompt | get_llm().with_structured_output(RouteQuery)).invoke({"question": state["question"]}).datasource
-    note = ""
+    prompt = make_prompt("당신은 한국 노동법 상담 시스템의 라우터입니다. 질문을 가장 적합한 경로로 분류하세요.", "{question}")
+    result = ask_structured(prompt, RouteQuery, {"question": state["question"]})
+    route = result.datasource if result else "vectorstore"
+    note = "" if result else " (분류 실패 → 기본 경로)"
     if route == "vectorstore" and not vectorstore_ready():
         route, note = ("web_search", " (벡터DB 없음 → 웹 검색)") if web_search_available() else ("vectorstore", " (벡터DB 비어 있음)")
     return {"route": route, "query": state["question"], "rewrites": 0, "generations": 0, "trace": [f"route → {route}{note}"]}
@@ -600,20 +658,16 @@ def retrieve(state: AgentState) -> AgentState:
     if not vectorstore_ready():
         # 지식베이스가 없으면 재작성 루프를 돌지 않고 바로 다음 단계로 넘긴다.
         return {"documents": [], "rewrites": MAX_REWRITES, "trace": ["retrieve: 벡터DB 비어 있음"]}
-    prompt = ChatPromptTemplate.from_messages(
-        [
-            (
-                "system",
-                "사용자 질문을 한국 노동법 조문 검색용 질의 3개로 바꾸세요. "
-                "구어체를 법률 용어로 바꾸고(예: 알바→단시간근로자, 잘렸다→해고, 월차→연차유급휴가), "
-                "관련 법령명이나 개념을 포함해 서로 다른 관점으로 작성하세요.",
-            ),
-            ("human", "{query}"),
-        ]
+    prompt = make_prompt(
+        "사용자 질문을 한국 노동법 조문 검색용 질의 3개로 바꾸세요. "
+        "구어체를 법률 용어로 바꾸고(예: 알바→단시간근로자, 잘렸다→해고, 월차→연차유급휴가), "
+        "관련 법령명이나 개념을 포함해 서로 다른 관점으로 작성하세요.",
+        "{query}",
     )
     try:
-        extra = (prompt | get_llm().with_structured_output(MultiQuery)).invoke({"query": query}).queries[:3]
-    except Exception:
+        result = ask_structured(prompt, MultiQuery, {"query": query})
+        extra = [q for q in (result.queries if result else []) if q.strip()][:3]
+    except Exception:  # Multi-Query는 보조 기능이라 실패해도 원 질문만으로 검색한다
         extra = []
     queries = [query, *extra]
 
@@ -625,30 +679,26 @@ def retrieve(state: AgentState) -> AgentState:
 
 def grade_documents(state: AgentState) -> AgentState:
     """Self-RAG Grade Documents / CRAG 관련성 검토: 관련 없는 문서를 걸러낸다."""
-    prompt = ChatPromptTemplate.from_messages(
-        [
-            ("system", "검색된 법령 문서가 사용자 질문에 답하는 데 필요한 정보를 담고 있는지 평가하세요. 키워드만 겹치고 내용이 무관하면 no."),
-            ("human", "질문: {question}\n\n문서:\n{document}"),
-        ]
+    prompt = make_prompt(
+        "검색된 법령 문서가 사용자 질문에 답하는 데 필요한 정보를 담고 있는지 평가하세요. 키워드만 겹치고 내용이 무관하면 no.",
+        "질문: {question}\n\n문서:\n{document}",
     )
-    grader = prompt | get_llm().with_structured_output(GradeDocument)
+    grader = prompt | structured(GradeDocument)
     docs = state.get("documents", [])
     verdicts = grader.batch([{"question": state["question"], "document": d.page_content} for d in docs]) if docs else []
-    kept = [d for d, v in zip(docs, verdicts) if v.relevant == "yes"]
+    # 평가 결과를 못 받은 문서(None)는 근거를 잃지 않도록 남겨 둔다. 최종 답변은 환각 검증을 한 번 더 거친다.
+    kept = [d for d, v in zip(docs, verdicts, strict=True) if v is None or v.relevant == "yes"]
     return {"documents": kept, "trace": [f"grade_documents: {len(docs)}개 중 {len(kept)}개 관련"]}
 
 
 def transform_query(state: AgentState) -> AgentState:
     """CRAG/Self-RAG Query Rewrite: 검색이 잘 되도록 질문을 다시 쓴다."""
-    prompt = ChatPromptTemplate.from_messages(
-        [
-            ("system", "아래 질문으로 법령 검색이 잘 되지 않았습니다. 의도를 유지하면서 구체적인 법률 용어와 쟁점을 담아 다시 쓰세요."),
-            ("human", "원 질문: {question}\n이전 검색 질의: {query}"),
-        ]
+    prompt = make_prompt(
+        "아래 질문으로 법령 검색이 잘 되지 않았습니다. 의도를 유지하면서 구체적인 법률 용어와 쟁점을 담아 다시 쓰세요.",
+        "원 질문: {question}\n이전 검색 질의: {query}",
     )
-    new_query = (prompt | get_llm().with_structured_output(RewrittenQuery)).invoke(
-        {"question": state["question"], "query": state["query"]}
-    ).query
+    result = ask_structured(prompt, RewrittenQuery, {"question": state["question"], "query": state["query"]})
+    new_query = result.query.strip() if result and result.query.strip() else state["question"]
     n = state.get("rewrites", 0) + 1
     # 이전 질의로 얻은 웹 결과·생성 횟수는 새 질의에 섞이지 않도록 초기화한다.
     return {"query": new_query, "rewrites": n, "web_results": [], "generations": 0, "trace": [f"transform_query #{n}: {new_query}"]}
@@ -661,7 +711,7 @@ def web_search(state: AgentState) -> AgentState:
     from tavily import TavilyClient
 
     try:
-        res = TavilyClient(api_key=os.environ["TAVILY_API_KEY"]).search(
+        res = TavilyClient(api_key=os.environ["TAVILY_API_KEY"].strip()).search(
             query=f"{state['query']} 노동법", max_results=4, search_depth="advanced"
         )
         docs = [
@@ -714,14 +764,16 @@ def generate(state: AgentState) -> AgentState:
         "1. 반드시 <참고자료>에 있는 내용만 근거로 답하세요. 자료에 없는 내용은 추측하지 말고 '자료에서 확인되지 않는다'고 말하세요.\n"
         "2. 법령 근거는 [근로기준법 제55조]처럼, 웹 자료는 (출처: URL)처럼 표시하세요.\n"
         "3. 먼저 결론을 한두 문장으로 말하고, 근거와 주의할 점을 이어서 설명하세요.\n"
-        "4. 쉬운 말로 설명하고 한국어로 답하세요."
+        "4. 쉬운 말로 설명하고 한국어로 답하세요. 한자나 다른 언어 문자를 섞지 말고 한글로만 쓰세요."
     )
     if strict:
         system += "\n5. 이전 답변에 자료로 뒷받침되지 않는 내용이 있었습니다. 자료에 명시된 사실만 사용하세요."
-    prompt = ChatPromptTemplate.from_messages([("system", system), ("human", "<참고자료>\n{context}\n</참고자료>\n\n질문: {question}")])
-    answer = (prompt | get_llm()).invoke(
-        {"today": date.today().isoformat(), "context": fmt_docs(context_docs), "question": state["question"]}
-    ).content
+    prompt = make_prompt(system, "<참고자료>\n{context}\n</참고자료>\n\n질문: {question}")
+    answer = text_of(
+        (prompt | get_llm()).invoke(
+            {"today": date.today().isoformat(), "context": fmt_docs(context_docs), "question": state["question"]}
+        )
+    )
     n = state.get("generations", 0) + 1
     return {"generation": answer, "generations": n, "trace": [f"generate #{n} (참고자료 {len(context_docs)}개)"]}
 
@@ -731,17 +783,13 @@ def check_generation(state: AgentState) -> AgentState:
     context_docs = state.get("documents", []) + state.get("web_results", [])
     if not context_docs:
         return {"grounded": False, "verdict": "end", "trace": ["check_generation: 참고자료 없음 → 검증 생략"]}
-    llm = get_llm()
-
-    h_prompt = ChatPromptTemplate.from_messages(
-        [
-            ("system", "답변의 사실 주장(숫자, 조문, 요건)이 참고자료로 뒷받침되는지 평가하세요. 자료에 없다고 밝히는 문장은 허용합니다."),
-            ("human", "<참고자료>\n{context}\n</참고자료>\n\n<답변>\n{generation}\n</답변>"),
-        ]
+    h_prompt = make_prompt(
+        "답변의 사실 주장(숫자, 조문, 요건)이 참고자료로 뒷받침되는지 평가하세요. 자료에 없다고 밝히는 문장은 허용합니다.",
+        "<참고자료>\n{context}\n</참고자료>\n\n<답변>\n{generation}\n</답변>",
     )
-    grounded = (h_prompt | llm.with_structured_output(GradeHallucination)).invoke(
-        {"context": fmt_docs(context_docs), "generation": state["generation"]}
-    ).grounded == "yes"
+    h_result = ask_structured(h_prompt, GradeHallucination, {"context": fmt_docs(context_docs), "generation": state["generation"]})
+    # 판정을 못 받으면 '실패'로 본다: 검증되지 않은 답변을 통과시키지 않는다.
+    grounded = h_result is not None and h_result.grounded == "yes"
 
     if not grounded:
         if state.get("generations", 0) < MAX_GENERATIONS:
@@ -755,17 +803,14 @@ def check_generation(state: AgentState) -> AgentState:
         }
     trace = ["hallucination_check: 통과"]
 
-    a_prompt = ChatPromptTemplate.from_messages(
-        [("system", "답변이 사용자 질문을 실제로 해결하는지 평가하세요."), ("human", "질문: {question}\n\n답변: {generation}")]
-    )
-    resolves = (a_prompt | llm.with_structured_output(GradeAnswer)).invoke(
-        {"question": state["question"], "generation": state["generation"]}
-    ).resolves == "yes"
+    a_prompt = make_prompt("답변이 사용자 질문을 실제로 해결하는지 평가하세요.", "질문: {question}\n\n답변: {generation}")
+    a_result = ask_structured(a_prompt, GradeAnswer, {"question": state["question"], "generation": state["generation"]})
+    resolves = a_result is None or a_result.resolves == "yes"  # 판정 불가 시 재작성 루프를 돌지 않는다
     can_retry = state.get("route") == "vectorstore" and state.get("rewrites", 0) < MAX_REWRITES and vectorstore_ready()
     if not resolves and can_retry:
-        return {"grounded": grounded, "verdict": "rewrite", "trace": trace + ["relevance_check: 실패 → 질문 재작성"]}
+        return {"grounded": True, "verdict": "rewrite", "trace": trace + ["relevance_check: 실패 → 질문 재작성"]}
     trace.append(f"relevance_check: {'통과' if resolves else '미흡'}")
-    return {"grounded": grounded, "verdict": "end", "trace": trace}
+    return {"grounded": True, "verdict": "end", "trace": trace}
 
 
 def calculator(state: AgentState) -> AgentState:
@@ -790,31 +835,29 @@ def calculator(state: AgentState) -> AgentState:
             break
         for call in ai.tool_calls:
             fn = CALC_TOOL_MAP.get(call["name"])
-            result = fn.invoke(call["args"]) if fn else f"알 수 없는 도구: {call['name']}"
+            try:
+                result = fn.invoke(call["args"]) if fn else f"알 수 없는 도구: {call['name']}"
+            except Exception as e:  # 인자 누락·형식 오류는 LLM에 돌려줘 스스로 고치게 한다
+                result = f"도구 호출 오류: {e}"
             used.append(call["name"])
             messages.append(ToolMessage(content=str(result), tool_call_id=call["id"]))
     if isinstance(messages[-1], ToolMessage) or getattr(messages[-1], "tool_calls", None):
         # 반복 한도에 걸려 도구 결과로 끝났다면, 도구 없이 한 번 더 호출해 최종 설명을 만든다.
         messages.append(get_llm().invoke(messages + [HumanMessage(content="지금까지의 계산 결과로 최종 답변을 정리해 주세요.")]))
     return {
-        "generation": messages[-1].content,
+        "generation": text_of(messages[-1]) or "계산 결과를 정리하지 못했습니다. 시급·근무시간 등을 포함해 다시 질문해 주세요.",
         "grounded": True,
         "trace": [f"calculator: {', '.join(used) or '도구 호출 없음'}"],
     }
 
 
 def general(state: AgentState) -> AgentState:
-    prompt = ChatPromptTemplate.from_messages(
-        [
-            (
-                "system",
-                "당신은 한국 노동법 상담 에이전트입니다. 노동법과 무관한 질문에는 짧게 답하고, "
-                "근로시간·임금·해고·연차·퇴직금·최저임금 같은 주제를 물어보면 도울 수 있다고 안내하세요.",
-            ),
-            ("human", "{question}"),
-        ]
+    prompt = make_prompt(
+        "당신은 한국 노동법 상담 에이전트입니다. 노동법과 무관한 질문에는 짧게 답하고, "
+        "근로시간·임금·해고·연차·퇴직금·최저임금 같은 주제를 물어보면 도울 수 있다고 안내하세요.",
+        "{question}",
     )
-    return {"generation": (prompt | get_llm()).invoke({"question": state["question"]}).content, "grounded": True, "trace": ["general"]}
+    return {"generation": text_of((prompt | get_llm()).invoke({"question": state["question"]})), "grounded": True, "trace": ["general"]}
 
 
 # ─────────────────────────────────────────────────────────────
@@ -882,8 +925,33 @@ def build_graph():
 # 8. CLI
 # ─────────────────────────────────────────────────────────────
 def require_api_key():
-    if not os.getenv("OPENAI_API_KEY"):
-        sys.exit("[!] OPENAI_API_KEY가 없습니다. .env.example을 복사해 .env를 만들고 키를 넣어주세요.")
+    if not API_KEY:
+        sys.exit("[!] BAZE_API_KEY가 없습니다. .env.example을 복사해 .env를 만들고 키를 넣어주세요.")
+    if os.getenv("BAZE_API_KEY") and not BASE_URL:
+        sys.exit("[!] BAZE_BASE_URL이 없습니다. .env에 Baze API 주소(예: https://.../v1)를 넣어주세요.")
+
+
+def describe_error(e: Exception) -> str:
+    """API 오류를 사용자가 바로 조치할 수 있는 안내문으로 바꾼다."""
+    import openai
+
+    if isinstance(e, openai.AuthenticationError):
+        return "API 키가 유효하지 않습니다 (401). .env의 BAZE_API_KEY와 BAZE_BASE_URL을 확인하세요."
+    if isinstance(e, openai.PermissionDeniedError):
+        return "이 키로는 해당 모델을 쓸 수 없습니다 (403). LLM_MODEL·EMBEDDING_MODEL 설정을 확인하세요."
+    if isinstance(e, openai.NotFoundError):
+        return f"모델이나 API 주소를 찾을 수 없습니다 (404). LLM_MODEL={LLM_MODEL}, EMBEDDING_MODEL={EMBEDDING_MODEL}, BAZE_BASE_URL을 확인하세요."
+    if isinstance(e, openai.RateLimitError):
+        return "요청 한도를 넘었습니다 (429). 잠시 후 다시 시도하세요."
+    if isinstance(e, openai.APIStatusError) and e.status_code == 402:
+        return "BAZE 계정 잔액이 부족합니다 (402). 크레딧을 충전한 뒤 다시 시도하세요."
+    if isinstance(e, openai.APITimeoutError):
+        return "API 응답 시간이 초과됐습니다. 잠시 후 다시 시도하세요."
+    if isinstance(e, openai.APIConnectionError):
+        return "API 서버에 연결할 수 없습니다. 인터넷 연결과 BAZE_BASE_URL을 확인하세요."
+    if isinstance(e, openai.APIStatusError):
+        return f"API 오류 ({e.status_code}): {e.message}"
+    return f"{type(e).__name__}: {e}"
 
 
 def answer(app, question: str, verbose: bool = True) -> str:
@@ -917,16 +985,19 @@ def main():
         return
 
     require_api_key()
-    if args.cmd == "ingest":
-        ingest(args.data_dir)
-        return
-
-    ensure_index()
-    app = build_graph()
-
-    if args.cmd == "ask":
-        print(answer(app, args.question, verbose=not args.quiet))
-        return
+    try:
+        if args.cmd == "ingest":
+            ingest(args.data_dir)
+            return
+        ensure_index()
+        app = build_graph()
+        if args.cmd == "ask":
+            print(answer(app, args.question, verbose=not args.quiet))
+            return
+    except KeyboardInterrupt:
+        sys.exit("\n[중단됨]")
+    except Exception as e:
+        sys.exit(f"[오류] {describe_error(e)}")
 
     print("노동법 상담 에이전트입니다. 질문을 입력하세요. (종료: exit)")
     while True:
@@ -940,8 +1011,10 @@ def main():
         if q:
             try:
                 print("\n" + answer(app, q, verbose=not args.quiet))
+            except KeyboardInterrupt:
+                print("\n[답변 중단]")
             except Exception as e:
-                print(f"[오류] {e}")
+                print(f"[오류] {describe_error(e)}")
 
 
 if __name__ == "__main__":

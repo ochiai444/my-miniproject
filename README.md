@@ -23,7 +23,7 @@
 
 | 강의 개념 | 이 프로젝트에서의 구현 | 코드 위치 (`main.py`) |
 |---|---|---|
-| **Knowledge Base** | 주요 노동법 4개, 30개 조문을 요약한 내장 지식베이스 `data/labor_law_kb.md`. 처음 실행할 때 자동 인덱싱하고 파일이 바뀌면 다시 인덱싱 | `ensure_index`, `index_is_stale` |
+| **Knowledge Base** | 주요 노동법 4개, 30개 조문을 요약한 내장 지식베이스 `data/labor_law_kb.md`. 처음 실행할 때 자동 인덱싱하고, 파일 추가·수정·삭제나 임베딩 모델 변경을 감지하면 다시 인덱싱 | `ensure_index`, `index_is_stale` |
 | **Extract Text** | MD·TXT를 읽고 작성 안내용 주석 제거, `# 법령명` 제목으로 한 파일 안의 여러 법령을 구분 | `extract_text`, `split_by_law` |
 | **Split Text: Semantic Chunking** | 법령의 의미 단위인 **조문(제N조)** 경계로 분할. 삭제된 조문은 건너뛰고, 부칙 조문은 `부칙<…> 제1조`로 본칙과 구분 | `split_law_text` |
 | **Chunking with Overlap** | 긴 조문은 `RecursiveCharacterTextSplitter`(1000자, overlap 150)로 다시 분할 | `split_law_text` |
@@ -82,12 +82,14 @@ pip install -r requirements.txt
 
 # API 키 설정
 copy .env.example .env          # macOS/Linux: cp .env.example .env
-# .env 파일을 열어 OPENAI_API_KEY 입력 (TAVILY_API_KEY는 선택)
+# .env 파일을 열어 BAZE_API_KEY, BAZE_BASE_URL 입력 (TAVILY_API_KEY는 선택)
 ```
 
 | 환경 변수 | 필수 | 설명 |
 |---|---|---|
-| `OPENAI_API_KEY` | ✅ | LLM과 임베딩 |
+| `BAZE_API_KEY` | ✅ | Baze 게이트웨이 키 (LLM과 임베딩) |
+| `BAZE_BASE_URL` | ✅ | Baze API 주소 (OpenAI 호환, 예: `https://.../v1`) |
+| `OPENAI_API_KEY` / `OPENAI_BASE_URL` | 대체 | `BAZE_*` 대신 넣으면 OpenAI(또는 다른 호환 서버)에 직접 연결 |
 | `TAVILY_API_KEY` | 선택 | 웹 검색(Corrective RAG 보완, 최신 정보). 없으면 웹 검색 단계는 건너뜁니다 |
 | `LLM_MODEL` | 선택 | 기본값 `gpt-4o-mini` |
 | `EMBEDDING_MODEL` | 선택 | 기본값 `text-embedding-3-small` |
@@ -103,7 +105,7 @@ copy .env.example .env          # macOS/Linux: cp .env.example .env
 | 근로자퇴직급여 보장법 | 적용 대상, 퇴직금 계산, 지급 기한 (3개) |
 | 남녀고용평등법 | 배우자 출산휴가, 육아휴직 (2개) |
 
-**내용 추가하기**: `data/` 폴더의 `.md`·`.txt` 파일을 고치거나 새로 넣으면 다음 실행 때 변경을 감지해 다시 인덱싱합니다. 형식은 아래처럼 `# 법령명` 아래에 `제N조(제목)`으로 시작하는 줄을 쓰면 됩니다.
+**내용 추가하기**: `data/` 폴더의 `.md`·`.txt` 파일을 고치거나 새로 넣거나 지우면 다음 실행 때 변경을 감지해 다시 인덱싱합니다 (임베딩 모델·서버를 바꿔도 다시 인덱싱). 형식은 아래처럼 `# 법령명` 아래에 `제N조(제목)`으로 시작하는 줄을 쓰면 됩니다.
 
 ```markdown
 # 근로기준법
