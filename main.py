@@ -88,7 +88,9 @@ def get_llm():
     if _llm is None:
         from langchain_openai import ChatOpenAI
 
-        _llm = ChatOpenAI(model=LLM_MODEL, temperature=0)
+        # gpt-5 이후·o 시리즈(추론 모델)는 temperature 지정을 거부할 수 있어 기본값을 쓴다.
+        reasoning = re.match(r"^(o\d|gpt-[5-9])", LLM_MODEL)
+        _llm = ChatOpenAI(model=LLM_MODEL) if reasoning else ChatOpenAI(model=LLM_MODEL, temperature=0)
     return _llm
 
 
