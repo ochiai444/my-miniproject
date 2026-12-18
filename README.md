@@ -89,6 +89,7 @@ copy .env.example .env          # macOS/Linux: cp .env.example .env
 |---|---|---|
 | `BAZE_API_KEY` | ✅ | Baze 게이트웨이 키 (LLM과 임베딩) |
 | `BAZE_BASE_URL` | ✅ | Baze API 주소 (OpenAI 호환, 예: `https://.../v1`) |
+| `AOAI_ENDPOINT` / `AOAI_API_KEY` | 대체 | Azure OpenAI (과제 실습 환경). 배포 이름은 `AOAI_DEPLOY_GPT4O_MINI`, `AOAI_DEPLOY_EMBED_3_SMALL`을 자동 사용 |
 | `OPENAI_API_KEY` / `OPENAI_BASE_URL` | 대체 | `BAZE_*` 대신 넣으면 OpenAI(또는 다른 호환 서버)에 직접 연결 |
 | `TAVILY_API_KEY` | 선택 | 웹 검색(Corrective RAG 보완, 최신 정보). 없으면 웹 검색 단계는 건너뜁니다 |
 | `LLM_MODEL` | 선택 | 기본값 `gpt-4o-mini` |
@@ -118,8 +119,8 @@ copy .env.example .env          # macOS/Linux: cp .env.example .env
 ## 5. 실행
 
 ```bash
-# 웹 버전 (브라우저에서 http://localhost:8501)
-streamlit run app.py
+# 웹 버전 (브라우저에서 http://localhost:8501) — main.py, app.py 어느 쪽으로 실행해도 됨
+streamlit run main.py
 
 # 대화형 상담 (처음 실행 시 지식베이스 자동 인덱싱)
 python main.py chat
@@ -147,12 +148,29 @@ python main.py ingest
 | 2023-03-02 입사, 2026-03-02 퇴사, 3개월 급여 900만원이면 퇴직금은? | `calculator` | `calc_severance_pay` 호출 → 9,008,219원 (주 15시간 미만·1년 미만이면 대상 아님, 통상임금이 더 크면 통상임금 기준) |
 | 시급 10,000원인데 2026년 최저임금 위반이에요? | `calculator` | `check_minimum_wage` → 시간당 320원 미달 |
 
+### 웹 배포 (Streamlit Community Cloud, 무료)
+
+1. https://share.streamlit.io 에 GitHub 계정으로 로그인 → **Create app** → 이 저장소 선택
+2. Branch `main`, Main file path `main.py`, App URL에 원하는 이름 입력 (→ `https://이름.streamlit.app`)
+3. **Advanced settings**에서 Python 3.12를 고르고, **Secrets**에 키를 넣습니다 (`.env`와 같은 내용, TOML 형식):
+   ```toml
+   BAZE_API_KEY = "baze_..."
+   BAZE_BASE_URL = "https://factchat-cloud.mindlogic.ai/v1/gateway"
+   LLM_MODEL = "claude-haiku-5-5"
+   EMBEDDING_MODEL = "text-embedding-3-small"
+   TAVILY_API_KEY = "tvly-..."    # 선택
+   APP_PASSWORD = "원하는 비밀번호"  # 선택: 넣으면 비밀번호를 아는 사람만 사용
+   ```
+4. **Deploy**. 첫 실행 때 지식베이스를 자동으로 인덱싱합니다.
+
+> 공개 앱은 누구나 접속할 수 있고 API 사용료는 키 주인에게 청구됩니다. 링크를 넓게 공유할 거라면 `APP_PASSWORD`를 설정하세요.
+
 ## 6. 프로젝트 구조
 
 ```
 my-miniproject/
 ├── main.py            # 에이전트 전체 (청킹·인덱싱, 그래프, 계산 도구, CLI)
-├── app.py             # Streamlit 웹 UI (main.py의 에이전트 사용)
+├── app.py             # Streamlit 실행용 진입점 (화면 코드는 main.py의 run_web_app)
 ├── requirements.txt
 ├── .env.example
 ├── data/

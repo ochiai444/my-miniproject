@@ -3,3 +3,4 @@ __pycache__/
 *.pyc
 .env
 vector_db/
+.streamlit/secrets.toml
