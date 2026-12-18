@@ -1,0 +1,20 @@
+# Python 3.10 ~ 3.13 권장 (3.14+ 는 numpy/faiss 휠이 없을 수 있음)
+
+# LLM · 임베딩 · 체인
+langchain-core>=1.0
+langchain-openai>=1.0
+langchain-text-splitters>=1.0
+
+# 에이전트 그래프 (Adaptive / Corrective / Self-RAG 흐름)
+langgraph>=1.0
+
+# Vector DB (FAISS Flat Index)
+faiss-cpu>=1.8
+numpy>=1.26
+
+# 웹 검색 (Corrective RAG 보완용, 선택)
+tavily-python>=0.5
+
+# 환경 변수 · 스키마
+python-dotenv>=1.0
+pydantic>=2.0
