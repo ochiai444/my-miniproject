@@ -21,25 +21,25 @@
 
 ## 1. 적용한 RAG 기법
 
-| 강의 개념 | 이 프로젝트에서의 구현 | 코드 위치 (`main.py`) |
+| 강의 개념 | 이 프로젝트에서의 구현 | 코드 위치 (`labor_agent/`) |
 |---|---|---|
-| **Knowledge Base** | 주요 노동법 4개, 30개 조문을 요약한 내장 지식베이스 `data/labor_law_kb.md`. 처음 실행할 때 자동 인덱싱하고, 파일 추가·수정·삭제나 임베딩 모델 변경을 감지하면 다시 인덱싱 | `ensure_index`, `index_is_stale` |
-| **Extract Text** | MD·TXT를 읽고 작성 안내용 주석 제거, `# 법령명` 제목으로 한 파일 안의 여러 법령을 구분 | `extract_text`, `split_by_law` |
-| **Split Text: Semantic Chunking** | 법령의 의미 단위인 **조문(제N조)** 경계로 분할. 삭제된 조문은 건너뛰고, 부칙 조문은 `부칙<…> 제1조`로 본칙과 구분 | `split_law_text` |
+| **Knowledge Base** | 주요 노동법 4개, 30개 조문을 요약한 내장 지식베이스 `data/labor_law_kb.md`. 처음 실행할 때 자동 인덱싱하고, 파일 추가·수정·삭제, 청킹 설정·임베딩 모델 변경, 인덱스 손상을 감지하면 다시 인덱싱 | `knowledge.ensure_index`, `index_is_stale` |
+| **Extract Text** | MD·TXT를 읽고 작성 안내용 주석 제거, `# 법령명` 제목으로 한 파일 안의 여러 법령을 구분 | `knowledge.extract_text`, `split_by_law` |
+| **Split Text: Semantic Chunking** | 법령의 의미 단위인 **조문(제N조)** 경계로 분할. 삭제된 조문은 건너뛰고, 부칙 조문은 `부칙<…> 제1조`로 본칙과 구분 | `knowledge.split_law_text` |
 | **Chunking with Overlap** | 긴 조문은 `RecursiveCharacterTextSplitter`(1000자, overlap 150)로 다시 분할 | `split_law_text` |
 | **Chunking with Metadata** | 청크마다 `law / article / title / source` 메타데이터와 `[근로기준법 제55조(휴일)]` 헤더 부착 | `split_law_text` |
-| **Embedding** | OpenAI `text-embedding-3-small` (가성비, 강의 비교표 참고) | `get_embeddings` |
-| **Indexing / Vector DB** | FAISS **Flat Index**(정규화 + 내적 = 코사인). 임베딩을 다 계산한 뒤 임시 파일 → 원자적 교체로 저장해, 중간에 실패해도 기존 인덱스 유지 | `FaissStore`, `ingest` |
-| **Adaptive RAG** | 질문 분석 → `vectorstore / web_search / calculator / general` 라우팅 | `route_question` |
-| **Pre-Retrieval: Multi-Query** | 질문을 법률 용어 질의 3개로 확장 (알바→단시간근로자, 잘렸다→해고) | `retrieve` |
-| **Retriever: MMR** | 질의별 MMR 검색(k=4, fetch_k=12)으로 비슷한 조문 중복을 줄임 | `FaissStore.max_marginal_relevance_search` |
-| **Post-Retrieval: Re-rank** | 여러 질의 결과를 **RRF**(Reciprocal Rank Fusion)로 합쳐 재정렬 | `_rrf_merge` |
-| **LongContextReorder** | 관련도 높은 문서를 앞·뒤에 배치해 *Lost in the Middle* 완화 | `long_context_reorder` |
-| **Self-RAG: Grade Documents** | 검색 문서마다 관련성 yes/no 평가 후 걸러냄 | `grade_documents` |
-| **Corrective RAG** | 관련 문서 0개 → 질문 재작성 후 재검색, 그래도 없거나 부족하면 **웹 검색**으로 보완 | `decide_after_grading`, `transform_query`, `web_search` |
-| **Self-RAG: Hallucination Check** | 답변이 참고자료에 근거했는지 검증하고, 실패하면 1회 재생성. 그래도 실패하면 답변 대신 **근거 부족 안내**를 반환 | `check_generation` |
-| **Self-RAG: Relevance Check** | 답변이 질문을 해결했는지 검증하고, 실패하면 질문 재작성 | `check_generation` |
-| **Agentic RAG** | LLM이 주휴수당·월급·퇴직금·최저임금 **계산 도구**를 직접 골라 호출 | `calculator`, `CALC_TOOLS` |
+| **Embedding** | OpenAI `text-embedding-3-small` (가성비, 강의 비교표 참고) | `llm.get_embeddings` |
+| **Indexing / Vector DB** | FAISS **Flat Index**(정규화 + 내적 = 코사인). 임베딩을 다 계산한 뒤 임시 파일 → 원자적 교체로 저장해, 중간에 실패해도 기존 인덱스 유지 | `knowledge.FaissStore`, `ingest` |
+| **Adaptive RAG** | 질문 분석 → `vectorstore / web_search / calculator / general` 라우팅 | `graph.route_question` |
+| **Pre-Retrieval: Multi-Query** | 질문을 법률 용어 질의 3개로 확장 (알바→단시간근로자, 잘렸다→해고) | `graph.retrieve` |
+| **Retriever: MMR** | 질의별 MMR 검색(k=4, fetch_k=12)으로 비슷한 조문 중복을 줄임 | `knowledge.FaissStore.max_marginal_relevance_search` |
+| **Post-Retrieval: Re-rank** | 여러 질의 결과를 **RRF**(Reciprocal Rank Fusion)로 합쳐 재정렬 | `graph.rrf_merge` |
+| **LongContextReorder** | 관련도 높은 문서를 앞·뒤에 배치해 *Lost in the Middle* 완화 | `graph.long_context_reorder` |
+| **Self-RAG: Grade Documents** | 검색 문서마다 관련성 yes/no 평가 후 걸러냄 | `graph.grade_documents` |
+| **Corrective RAG** | 관련 문서 0개 → 질문 재작성 후 재검색, 그래도 없거나 부족하면 **웹 검색**으로 보완 | `graph.decide_after_grading`, `transform_query`, `web_search` |
+| **Self-RAG: Hallucination Check** | 답변이 참고자료에 근거했는지 검증하고, 실패하면 1회 재생성. 그래도 실패하면 답변 대신 **근거 부족 안내**를 반환 | `graph.check_generation` |
+| **Self-RAG: Relevance Check** | 답변이 질문을 해결했는지 검증하고, 실패하면 질문 재작성 | `graph.check_generation` |
+| **Agentic RAG** | LLM이 주휴수당·월급·퇴직금·최저임금 **계산 도구**를 직접 골라 호출 | `graph.calculator`, `tools.CALC_TOOLS` |
 
 ## 2. 에이전트 구조
 
@@ -169,8 +169,18 @@ python main.py ingest
 
 ```
 my-miniproject/
-├── main.py            # 에이전트 전체 (청킹·인덱싱, 그래프, 계산 도구, CLI)
-├── app.py             # Streamlit 실행용 진입점 (화면 코드는 main.py의 run_web_app)
+├── main.py            # 실행 진입점: python main.py … (CLI) / streamlit run main.py (웹)
+├── app.py             # Streamlit 실행용 진입점
+├── labor_agent/       # 에이전트 코드
+│   ├── config.py      # 환경 변수·API 제공자 자동 선택·상수 (최저임금 표 등)
+│   ├── llm.py         # LLM·임베딩 생성, 구조화 출력, API 오류 안내
+│   ├── knowledge.py   # 조문 단위 청킹, FAISS 벡터 저장소, 인덱싱·변경 감지
+│   ├── tools.py       # 계산 도구 (주휴수당·월급·최저임금·퇴직금)
+│   ├── graph.py       # LangGraph 상태·노드·분기·그래프 조립
+│   ├── cli.py         # 명령줄 인터페이스
+│   └── web.py         # Streamlit 화면
+├── tests/
+│   └── test_offline.py  # API 키 없이 도는 테스트 (python -m unittest discover -s tests)
 ├── requirements.txt
 ├── .env.example
 ├── data/
@@ -189,7 +199,7 @@ my-miniproject/
 
 ## 8. 한계와 개선 아이디어
 
-- 최저임금 표(`MINIMUM_WAGE`, 지식베이스 최저임금법 제8조)는 2023~2026년만 들어 있습니다. 새 연도가 고시되면 두 곳 모두 추가해야 합니다(표에 없는 연도는 웹 검색으로 확인하라고 안내합니다).
+- 최저임금 표(`labor_agent/config.py`의 `MINIMUM_WAGE`, 지식베이스 최저임금법 제8조)는 2023~2026년만 들어 있습니다. 새 연도가 고시되면 두 곳 모두 추가해야 합니다(표에 없는 연도는 웹 검색으로 확인하라고 안내합니다).
 - 계산기는 주 5일 근무와 단순한 임금 구성을 가정합니다. 실제 퇴직금은 고용노동부 퇴직금 계산기로 교차 확인하세요.
 - 지식베이스는 30개 조문 요약이라 범위가 제한적입니다. 조문을 추가하거나 고용노동부 Q&A 같은 자료를 `data/`에 넣으면 커버리지가 늘어납니다.
 - 판례·행정해석은 포함하지 않았습니다. 판례 데이터를 별도 인덱스로 두고 라우터에 경로를 추가하면 확장할 수 있습니다.
